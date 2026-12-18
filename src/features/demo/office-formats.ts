@@ -5,7 +5,6 @@ export const OFFICE_UPLOAD_ACCEPT = [
   ".docm",
   ".odt",
   ".rtf",
-  ".txt",
   ".xlsx",
   ".xls",
   ".ods",

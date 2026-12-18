@@ -243,7 +243,7 @@ await createEditorView({
 
 **支持的文件类型：**
 
-- Word: `.docx`, `.doc`, `.odt`, `.rtf`, `.txt`
+- Word: `.docx`, `.doc`, `.odt`, `.rtf`
 - Excel: `.xlsx`, `.xls`, `.ods`, `.csv`
 - PowerPoint: `.pptx`, `.ppt`, `.odp`
 
