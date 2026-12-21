@@ -1,10 +1,11 @@
 /// <reference lib="webworker" />
 
 import { AvsFileType, X2tConvertParams, X2tConvertResult } from "./types";
-import { loadX2tPdfFonts } from "./x2t-assets";
 import {
   fetchMaybeBrotliAsset,
   fetchMaybeBrotliScript,
+  loadCatalogFontsForPdfPayload,
+  loadX2tPdfFonts,
 } from "./x2t-assets";
 import { getStaticResource, resolveSiteUrl } from "../../const";
 
@@ -889,14 +890,27 @@ async function convert({
 
   let allFonts = fonts;
   if (needsPdfFonts) {
-    const pdfFontsRoot = getWorkerStaticResource({
+    const workerStaticResource = getWorkerStaticResource({
       staticResource,
-    } as X2tConvertParams).x2t.pdfFonts.root;
+    } as X2tConvertParams);
+    const pdfFontsRoot = workerStaticResource.x2t.pdfFonts.root;
     const pdfFonts = await loadX2tPdfFonts(
       self.location.origin,
       pdfFontsRoot,
     );
     allFonts = { ...pdfFonts, ...fonts };
+
+    /**
+     * @description 打印合并（pdf.bin）按渲染字体内部名 + 字形索引画字，
+     * 必须提供 SDK 目录中的同款字体，否则可能导致字形错位（乱码）和越界崩溃。
+     */
+    if (pdfBin?.byteLength && workerStaticResource.x2t.sdkFonts) {
+      const catalogFonts = await loadCatalogFontsForPdfPayload(
+        pdfBin,
+        workerStaticResource.x2t.sdkFonts,
+      );
+      allFonts = { ...allFonts, ...catalogFonts };
+    }
   }
 
   writeFonts(allFonts);

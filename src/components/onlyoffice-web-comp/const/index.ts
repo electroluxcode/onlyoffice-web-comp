@@ -111,6 +111,11 @@ export type StaticResource = {
       root: string;
       default: string;
     };
+    /** SDK 字体目录（/fonts/{id}，混淆二进制）与 AllFonts.js 名称索引 */
+    sdkFonts: {
+      root: string;
+      catalog: string;
+    };
   };
 };
 
@@ -218,6 +223,10 @@ function buildStaticResource(): StaticResource {
       pdfFonts: {
         root: x2tPdfFontsRoot,
         default: `${x2tPdfFontsRoot}/${X2T_PDF_DEFAULT_FONT_FILE}`,
+      },
+      sdkFonts: {
+        root: `${onlyofficeRoot}/fonts`,
+        catalog: `${onlyofficeRoot}/sdkjs/common/AllFonts.js`,
       },
     },
   };
