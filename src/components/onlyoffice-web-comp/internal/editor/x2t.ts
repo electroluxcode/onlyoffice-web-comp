@@ -50,6 +50,10 @@ export class X2tConverter {
         sdkFonts: {
           root: resolveSiteUrl(origin, staticResource.x2t.sdkFonts.root),
           catalog: resolveSiteUrl(origin, staticResource.x2t.sdkFonts.catalog),
+          convertedRoot: resolveSiteUrl(
+            origin,
+            staticResource.x2t.sdkFonts.convertedRoot,
+          ),
         },
       },
     };

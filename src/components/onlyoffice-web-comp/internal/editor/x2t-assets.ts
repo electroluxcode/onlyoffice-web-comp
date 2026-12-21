@@ -22,8 +22,21 @@ function isJavaScriptSource(data: Uint8Array) {
   return /^\s*(\/\/|\/\*|var |function|\(function)/.test(head);
 }
 
+/** sfnt 字体 magic：TrueType / OTTO (CFF) / TrueType 集合。 */
+const SFNT_MAGICS = [
+  [0x00, 0x01, 0x00, 0x00],
+  [0x4f, 0x54, 0x54, 0x4f],
+  [0x74, 0x74, 0x63, 0x66],
+] as const;
+
+function isSfntFont(data: Uint8Array) {
+  return SFNT_MAGICS.some((magic) =>
+    magic.every((byte, index) => data[index] === byte),
+  );
+}
+
 function isAlreadyDecompressed(data: Uint8Array) {
-  return isWasmBinary(data) || isJavaScriptSource(data);
+  return isWasmBinary(data) || isJavaScriptSource(data) || isSfntFont(data);
 }
 
 function canDecompressBrotliInBrowser() {
@@ -434,13 +447,53 @@ async function loadCatalogFontBinary(
   return pending;
 }
 
+/** OTTO (CFF) sfnt magic：x2t 打印合并无法从 CFF 提取字形轮廓。 */
+const OTTO_MAGIC = [0x4f, 0x54, 0x54, 0x4f] as const;
+
+function isOttoFont(bytes: Uint8Array) {
+  return (
+    bytes.length >= 4 &&
+    OTTO_MAGIC.every((byte, index) => bytes[index] === byte)
+  );
+}
+
+const convertedOttoFontBinaries = new Map<string, Promise<Uint8Array | null>>();
+
+/**
+ * @description 拉取离线转换的 TrueType 版目录字体
+ * （scripts/convert-otto-catalog-fonts.py 生成，{id}.ttf；磁盘上为 brotli
+ * 内容，与 x2t.wasm 同一约定，经 fetchMaybeBrotliAsset 透明解压）。
+ */
+function loadConvertedOttoFont(
+  convertedRoot: string,
+  fileName: string,
+  fetchImpl: typeof fetch,
+): Promise<Uint8Array | null> {
+  const cacheKey = `${convertedRoot}/${fileName}`;
+  let pending = convertedOttoFontBinaries.get(cacheKey);
+  if (!pending) {
+    pending = (async () => {
+      const url = resolveSiteUrl("", `${convertedRoot}/${fileName}.ttf`);
+      try {
+        const buffer = await fetchMaybeBrotliAsset(url, fetchImpl);
+        return buffer.byteLength ? new Uint8Array(buffer) : null;
+      } catch (error) {
+        console.warn("[x2t-assets] converted OTTO font fetch failed:", url, error);
+        return null;
+      }
+    })();
+    convertedOttoFontBinaries.set(cacheKey, pending);
+  }
+  return pending;
+}
+
 /**
  * @description 依据打印 payload 引用的字体名加载 SDK 目录字体。
  * @returns key 仅作去重占位；x2t 按字体文件内部 name 表匹配，key 不参与匹配。
  */
 export async function loadCatalogFontsForPdfPayload(
   pdfBin: Uint8Array,
-  sdkFonts: { root: string; catalog: string },
+  sdkFonts: { root: string; catalog: string; convertedRoot: string },
   fetchImpl: typeof fetch = fetch,
 ): Promise<Record<string, Uint8Array>> {
   const candidates = extractPdfPayloadFontNames(pdfBin);
@@ -481,9 +534,27 @@ export async function loadCatalogFontsForPdfPayload(
     }
     for (const face of faces) {
       const prepared = prepareCatalogFont(bytes, face);
-      if (prepared) {
-        fonts[`sdkfont-${fileName}-${faceCounter++}.ttf`] = prepared;
+      if (!prepared) {
+        continue;
       }
+      if (isOttoFont(prepared)) {
+        // x2t 打印合并无法从 CFF/OTTO 提取字形轮廓（子集写空轮廓 → 黑点），
+        // 改用离线转换的 TrueType 版本。
+        const converted = await loadConvertedOttoFont(
+          sdkFonts.convertedRoot,
+          fileName,
+          fetchImpl,
+        );
+        if (converted) {
+          fonts[`sdkfont-${fileName}-${faceCounter++}.ttf`] = converted;
+          continue;
+        }
+        console.warn(
+          "[x2t-assets] OTTO font without converted TTF, print output may garble:",
+          fileName,
+        );
+      }
+      fonts[`sdkfont-${fileName}-${faceCounter++}.ttf`] = prepared;
     }
   }
   return fonts;
