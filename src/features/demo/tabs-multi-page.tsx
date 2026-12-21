@@ -74,7 +74,7 @@ const DOC_PRESETS: Record<DocKind, DocPreset> = {
     badge: "W",
     fileType: FILE_TYPE.DOCX,
     defaultFileName: "New_Document.docx",
-    accept: ".docx,.doc,.docm,.odt,.rtf,.txt",
+    accept: ".docx,.doc,.docm,.odt,.rtf",
   },
   excel: {
     label: "Excel",
@@ -723,7 +723,7 @@ export function TabsMultiPage({ embedded = false }: { embedded?: boolean }) {
       <input
         ref={fileInputRef}
         type="file"
-        accept={activePreset?.accept ?? ".docx,.doc,.odt,.rtf,.txt"}
+        accept={activePreset?.accept ?? ".docx,.doc,.odt,.rtf"}
         className="hidden"
         onChange={(event) => {
           const file = event.target.files?.[0];

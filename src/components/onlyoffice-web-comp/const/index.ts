@@ -111,6 +111,14 @@ export type StaticResource = {
       root: string;
       default: string;
     };
+    /** SDK 字体目录（/fonts/{id}，混淆二进制）与 AllFonts.js 名称索引；
+     * convertedRoot 为其中 OTTO (CFF) 字体的离线 TrueType 转换版
+     * （scripts/convert-otto-catalog-fonts.py 生成，x2t 打印合并无法用 CFF）。 */
+    sdkFonts: {
+      root: string;
+      catalog: string;
+      convertedRoot: string;
+    };
   };
 };
 
@@ -218,6 +226,11 @@ function buildStaticResource(): StaticResource {
       pdfFonts: {
         root: x2tPdfFontsRoot,
         default: `${x2tPdfFontsRoot}/${X2T_PDF_DEFAULT_FONT_FILE}`,
+      },
+      sdkFonts: {
+        root: `${onlyofficeRoot}/fonts`,
+        catalog: `${onlyofficeRoot}/sdkjs/common/AllFonts.js`,
+        convertedRoot: `${onlyofficeRoot}/x2t-fonts/otto-ttf`,
       },
     },
   };

@@ -284,6 +284,11 @@ export interface X2tConvertParams {
         root: string;
         default: string;
       };
+      sdkFonts: {
+        root: string;
+        catalog: string;
+        convertedRoot: string;
+      };
     };
   };
 }
