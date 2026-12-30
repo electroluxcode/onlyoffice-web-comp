@@ -222,6 +222,12 @@ function getUrl(data: Uint8Array, type?: string) {
   return URL.createObjectURL(blob);
 }
 
+function revokeBlobUrl(url: string | undefined) {
+  if (url && url.startsWith("blob:")) {
+    URL.revokeObjectURL(url);
+  }
+}
+
 function escapeRegExp(value: string) {
   return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
@@ -674,20 +680,25 @@ function collectTextFragments(
 
 function summarizeLockBlock(block: unknown) {
   const blocks = normalizeCoAuthoringLockBlocks(block);
+  const locks: Array<Record<string, unknown>> = [];
+  const limit = Math.min(blocks.length, 3);
+  for (let i = 0; i < limit; i += 1) {
+    const item = blocks[i];
+    if (typeof item === "object" && item !== null) {
+      const record = item as Record<string, unknown>;
+      locks.push({
+        guid: getStringField(record, "guid"),
+        sheetId: record.sheetId ?? record.sheet ?? record.tabId,
+        range: record.range ?? record.bbox ?? record.bounds,
+        raw: describeValue(record),
+      });
+    } else {
+      locks.push({ raw: describeValue(item) });
+    }
+  }
   return {
     lockCount: blocks.length,
-    locks: blocks.slice(0, 3).map((item) => {
-      if (typeof item === "object" && item !== null) {
-        const record = item as Record<string, unknown>;
-        return {
-          guid: getStringField(record, "guid"),
-          sheetId: record.sheetId ?? record.sheet ?? record.tabId,
-          range: record.range ?? record.bbox ?? record.bounds,
-          raw: describeValue(record),
-        };
-      }
-      return { raw: describeValue(item) };
-    }),
+    locks,
   };
 }
 
@@ -743,10 +754,22 @@ function summarizeSaveChanges(record: Record<string, unknown>) {
   const parsedFirstChange =
     typeof firstChange === "string" ? tryParseJson(firstChange) : firstChange;
   const textPreview = collectTextFragments(changes ?? firstChange);
-  const packets = changes?.map(summarizeChangePacket);
-  const changeBytes =
-    packets?.reduce((total, packet) => total + (packet.byteLength ?? 0), 0) ??
-    getPayloadByteLength(firstChange);
+  let packets: Array<ReturnType<typeof summarizeChangePacket>> | undefined;
+  let changeBytes: number | undefined;
+  if (changes) {
+    packets = [];
+    let totalBytes = 0;
+    for (let i = 0; i < changes.length; i += 1) {
+      const packet = summarizeChangePacket(changes[i]);
+      totalBytes += packet.byteLength ?? 0;
+      if (i < 4) {
+        packets.push(packet);
+      }
+    }
+    changeBytes = totalBytes;
+  } else {
+    changeBytes = getPayloadByteLength(firstChange);
+  }
 
   return {
     start: getBooleanField(record, "startSaveChanges"),
@@ -758,7 +781,7 @@ function summarizeSaveChanges(record: Record<string, unknown>) {
     releaseLocks: getBooleanField(record, "releaseLocks"),
     changesCount: changes?.length,
     changeBytes,
-    packets: packets?.slice(0, 4),
+    packets,
     firstChange: describeValue(parsedFirstChange),
     textPreview,
   };
@@ -905,6 +928,7 @@ export class EditorServer {
   };
   private participants: Participant[] = [];
   private syncChangesIndex = 0;
+  private loadGeneration = 0;
   private loadPromise: Promise<void> | null = null;
   private loadBlocked = false;
 
@@ -978,8 +1002,12 @@ export class EditorServer {
   private createLoadPromise(
     buffer: ArrayBuffer | (() => Promise<ArrayBuffer>),
     fileType: string,
+    generation: number,
   ) {
-    return this.loadDocument(buffer, fileType).catch((err) => {
+    return this.loadDocument(buffer, fileType, generation).catch((err) => {
+      if (generation !== this.loadGeneration) {
+        return;
+      }
       const error = err instanceof Error ? err : new Error(String(err));
       this.notifyLoadError(error);
       if (isOfficeXmlSizeLimitExceededError(error)) {
@@ -1006,6 +1034,7 @@ export class EditorServer {
   }
 
   private setEditorBinUrl(data: Uint8Array) {
+    revokeBlobUrl(this.urlsMap.get("Editor.bin"));
     this.fsMap.set("Editor.bin", data);
     if (typeof window !== "undefined" && isOnlyOfficeCdnMode()) {
       this.urlsMap.set("Editor.bin", this.getCacheFileUrl("Editor.bin"));
@@ -1014,24 +1043,31 @@ export class EditorServer {
     this.urlsMap.set("Editor.bin", getUrl(data));
   }
 
+  disconnectSockets() {
+    for (const socket of this.sockets) {
+      const handler = this.messageHandlers.get(socket);
+      if (handler) {
+        socket.server.off("message", handler);
+      }
+      socket.dispose();
+    }
+    this.sockets.clear();
+    this.messageHandlers = new WeakMap();
+  }
+
   reset() {
+    this.loadGeneration += 1;
+
     if (this.pendingExport) {
       window.clearTimeout(this.pendingExport.timer);
       this.pendingExport.reject(new Error("Editor server reset"));
       this.pendingExport = null;
     }
 
-    for (const socket of this.sockets) {
-      const handler = this.messageHandlers.get(socket);
-      if (handler) {
-        socket.server.off("message", handler);
-      }
-    }
-    this.sockets.clear();
-    this.messageHandlers = new WeakMap();
+    this.disconnectSockets();
 
     if (this.urlsMap.size > 0) {
-      this.urlsMap.forEach((url) => URL.revokeObjectURL(url));
+      this.urlsMap.forEach((url) => revokeBlobUrl(url));
     }
 
     this.id = "";
@@ -1054,12 +1090,19 @@ export class EditorServer {
     file: File,
     { fileType, fileName }: { fileType?: string; fileName?: string } = {},
   ) {
+    const generation = ++this.loadGeneration;
     this.fileType = fileType || getFileExt(file.name) || "docx";
     const title = ensureTitleWithExtension(fileName || file.name, this.fileType);
     const documentType = getDocumentType(this.fileType);
     this.id = randomId();
     this.title = title;
     const buffer = await file.arrayBuffer();
+    if (generation !== this.loadGeneration) {
+      return {
+        id: this.id,
+        documentType,
+      };
+    }
     const sizeLimitError = this.getOfficeXmlSizeLimitError(
       buffer,
       this.fileType,
@@ -1074,7 +1117,11 @@ export class EditorServer {
       };
     }
 
-    this.loadPromise = this.createLoadPromise(buffer, this.fileType);
+    this.loadPromise = this.createLoadPromise(
+      buffer,
+      this.fileType,
+      generation,
+    );
 
     return {
       id: this.id,
@@ -1083,6 +1130,7 @@ export class EditorServer {
   }
 
   openNew(fileType?: string, fileName?: string) {
+    this.loadGeneration += 1;
     this.fileType = fileType || "docx";
     this.id = randomId();
     this.loadPromise = null;
@@ -1135,6 +1183,7 @@ export class EditorServer {
       loader?: (url: string) => Promise<ArrayBuffer>;
     } = {},
   ) {
+    const generation = ++this.loadGeneration;
     const rawTitle =
       fileName || decodeURIComponent(url.split("/").pop() || "Document");
     this.fileType = fileType || getFileExt(rawTitle) || "docx";
@@ -1142,7 +1191,11 @@ export class EditorServer {
     this.id = randomId();
     this.loadBlocked = false;
     this.title = ensureTitleWithExtension(rawTitle, this.fileType);
-    this.loadPromise = this.createLoadPromise(() => loader(url), this.fileType);
+    this.loadPromise = this.createLoadPromise(
+      () => loader(url),
+      this.fileType,
+      generation,
+    );
 
     return {
       id: this.id,
@@ -1330,9 +1383,13 @@ export class EditorServer {
   private async loadDocument(
     buffer: ArrayBuffer | (() => Promise<ArrayBuffer>),
     fileType: string,
+    generation: number,
   ) {
     if (typeof buffer == "function") {
       buffer = await buffer();
+    }
+    if (generation !== this.loadGeneration) {
+      return;
     }
 
     const bytes = new Uint8Array(buffer);
@@ -1360,13 +1417,19 @@ export class EditorServer {
       ));
     }
 
+    if (generation !== this.loadGeneration) {
+      return;
+    }
+
     if (!output) {
       throw new Error(`Failed to convert ${sourceFileType} file`);
     }
 
     if (this.urlsMap.size > 0) {
-      this.urlsMap.forEach((url) => URL.revokeObjectURL(url));
+      this.urlsMap.forEach((url) => revokeBlobUrl(url));
     }
+    this.urlsMap.clear();
+    this.fsMap.clear();
     this.fsMap.set("Editor.bin", output);
     this.setEditorBinUrl(output);
     for (const name in media) {
@@ -1605,6 +1668,7 @@ export class EditorServer {
     data: Uint8Array,
     downloadFileName: string,
   ) {
+    revokeBlobUrl(this.urlsMap.get(outputName));
     this.fsMap.set(outputName, data);
     this.downloadFileNames.set(outputName, downloadFileName);
     const mimeType = getOnlyOfficeMimeType(
@@ -1884,13 +1948,25 @@ export class EditorServer {
   }
 
   handleConnect({ socket }: { socket: MockSocket }) {
-    this.logRaw("log", "socket", "connect", ["connect: ", socket]);
+    this.logRaw(
+      "log",
+      "socket",
+      "connect",
+      ["connect:", socket.id],
+      { socketId: socket.id },
+    );
     this.registerSocketTransport(socket);
     this.sendCoAuthoringHandshake(socket);
   }
 
   handleDisconnect({ socket }: { socket: MockSocket }) {
-    this.logRaw("log", "socket", "disconnect", ["disconnect: ", socket]);
+    this.logRaw(
+      "log",
+      "socket",
+      "disconnect",
+      ["disconnect:", socket.id],
+      { socketId: socket.id },
+    );
 
     const handler = this.messageHandlers.get(socket);
     if (handler) {
@@ -1951,7 +2027,7 @@ export class EditorServer {
       "log",
       "socket",
       `ws outgoing: ${summary.label}`,
-      ["[ws] >> ", ...msg],
+      ["[ws] >> ", summary.label, summary],
       summary,
     );
     socket.server.emit("message", ...msg);
@@ -1973,7 +2049,7 @@ export class EditorServer {
       "log",
       "socket",
       `ws incoming: ${incomingSummary.label}`,
-      ["[ws] << ", msg, args],
+      ["[ws] << ", incomingSummary.label, incomingSummary],
       incomingSummary,
     );
 
@@ -2176,7 +2252,7 @@ export class EditorServer {
         "log",
         "download",
         `downloadAs chunk: ${downloadSummary.label || "unknown"}`,
-        ["downloadAs -> ", cmd, buffer],
+        ["downloadAs -> ", downloadSummary.label, downloadSummary],
         downloadSummary,
       );
 

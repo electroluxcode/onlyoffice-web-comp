@@ -1,3 +1,5 @@
+import { EDITOR_LOG_LIMITS } from "../../const";
+
 export type EditorLogLevel = "log" | "info" | "warn" | "error";
 
 export type EditorLogCategory = "socket" | "download" | "worker" | "operation";
@@ -13,11 +15,104 @@ export type EditorLogEntry = {
 
 type ConsoleMethod = (...args: unknown[]) => void;
 
+function sanitizeLogValue(
+  value: unknown,
+  depth = 0,
+  seen = new WeakSet<object>(),
+): unknown {
+  if (value == null || typeof value === "number" || typeof value === "boolean") {
+    return value;
+  }
+  if (typeof value === "string") {
+    return value.length > EDITOR_LOG_LIMITS.MAX_STRING_LENGTH
+      ? `${value.slice(0, 256)}... (${value.length} chars)`
+      : value;
+  }
+  if (typeof value === "function") {
+    return `[Function ${value.name || "anonymous"}]`;
+  }
+  if (typeof value !== "object") {
+    return String(value);
+  }
+  const tag = Object.prototype.toString.call(value);
+  if (value instanceof ArrayBuffer || tag === "[object ArrayBuffer]") {
+    return `[ArrayBuffer ${(value as ArrayBuffer).byteLength} bytes]`;
+  }
+  if (ArrayBuffer.isView(value)) {
+    return `[${value.constructor?.name || "TypedArray"} ${value.byteLength} bytes]`;
+  }
+  if (
+    (typeof Blob !== "undefined" && value instanceof Blob) ||
+    tag === "[object Blob]" ||
+    tag === "[object File]"
+  ) {
+    return `[Blob ${(value as Blob).size} bytes]`;
+  }
+  const record = value as Record<string, unknown>;
+  if (
+    value instanceof Error ||
+    (typeof record.message === "string" &&
+      typeof record.name === "string" &&
+      typeof record.stack === "string")
+  ) {
+    return {
+      name: String(record.name),
+      message: sanitizeLogValue(record.message, depth + 1, seen),
+    };
+  }
+  if (
+    record.window === value ||
+    (typeof record.nodeType === "number" &&
+      typeof record.nodeName === "string") ||
+    (typeof window !== "undefined" &&
+      (value === window ||
+        (typeof Node !== "undefined" && value instanceof Node)))
+  ) {
+    return "[DOMObject]";
+  }
+  if (
+    value.constructor?.name === "MockSocket" ||
+    ("server" in record && "_clientEmitter" in record)
+  ) {
+    return `[MockSocket ${String(record.id ?? "")}]`;
+  }
+  if (seen.has(value)) {
+    return "[Circular]";
+  }
+  if (depth >= EDITOR_LOG_LIMITS.MAX_DEPTH) {
+    return Array.isArray(value) ? `[Array(${value.length})]` : "[Object]";
+  }
+  seen.add(value);
+  if (Array.isArray(value)) {
+    const items: unknown[] = [];
+    const limit = Math.min(value.length, EDITOR_LOG_LIMITS.MAX_ARRAY_ITEMS);
+    for (let i = 0; i < limit; i += 1) {
+      items.push(sanitizeLogValue(value[i], depth + 1, seen));
+    }
+    if (value.length > limit) {
+      items.push(`... (${value.length - limit} more)`);
+    }
+    return items;
+  }
+  const keys = Object.keys(record);
+  const result: Record<string, unknown> = {};
+  for (const key of keys.slice(0, EDITOR_LOG_LIMITS.MAX_OBJECT_KEYS)) {
+    result[key] = sanitizeLogValue(record[key], depth + 1, seen);
+  }
+  if (keys.length > EDITOR_LOG_LIMITS.MAX_OBJECT_KEYS) {
+    result._truncatedKeys = keys.length - EDITOR_LOG_LIMITS.MAX_OBJECT_KEYS;
+  }
+  return result;
+}
+
 export class EditorLogger {
   private entries: EditorLogEntry[] = [];
   private nextId = 1;
 
-  constructor(private readonly editorId: string) {}
+  constructor(
+    private readonly editorId: string,
+    private readonly maxEntries: number = EDITOR_LOG_LIMITS.DEFAULT_MAX_ENTRIES,
+  ) {}
 
   private getConsoleMethod(level: EditorLogLevel): ConsoleMethod {
     return console[level] ?? console.log;
@@ -30,22 +125,28 @@ export class EditorLogger {
     details: unknown[],
     consoleArgs?: unknown[],
   ) {
+    const sanitizedDetails = details.map((detail) => sanitizeLogValue(detail));
     const entry: EditorLogEntry = {
       id: this.nextId++,
       time: new Date().toISOString(),
       level,
       category,
       message,
-      details,
+      details: sanitizedDetails,
     };
     this.entries.push(entry);
+    if (this.entries.length > this.maxEntries) {
+      this.entries.splice(0, this.entries.length - this.maxEntries);
+    }
 
-    this.getConsoleMethod(level)(
-      ...(consoleArgs ?? [
+    const safeConsoleArgs = (
+      consoleArgs ?? [
         `[OnlyOffice:${this.editorId}] [${category}] ${message}`,
         ...details,
-      ]),
-    );
+      ]
+    ).map((arg) => sanitizeLogValue(arg));
+
+    this.getConsoleMethod(level)(...safeConsoleArgs);
   }
 
   log(category: EditorLogCategory, message: string, ...details: unknown[]) {

@@ -1,4 +1,5 @@
 import {
+  cleanupOnlyOfficeProxies,
   installOnlyOfficeProxies,
   installReporterWindowHook,
   registerScopedIo,
@@ -7,6 +8,7 @@ import {
   type ReporterHookWindow,
   type ScopedIoFactory,
 } from "../internal/editor/runtime-bridge";
+import { converter } from "../internal/editor/x2t";
 import {
   callCrossOriginEditor,
   canAccessIframeWindow,
@@ -193,6 +195,8 @@ export class EditorManager {
   private revisionReviewMode = false;
   private wordContentSyncPromise: Promise<void> | null = null;
   private wordContentSyncTeardown: (() => void) | null = null;
+  private wordContentSyncGeneration = 0;
+  private saveShortcutTeardown: (() => void) | null = null;
   private crossOriginBridgeTeardown: (() => void) | null = null;
   private officeXmlSizeLimitOverlayTeardown: (() => void) | null = null;
   private officeXmlSizeLimitPayload: OfficeXmlSizeLimitExceededPayload | null =
@@ -561,6 +565,24 @@ export class EditorManager {
 
     doc.addEventListener("keydown", blockSaveShortcut, true);
     win.__ONLYOFFICE_SAVE_BLOCKED__ = true;
+    this.saveShortcutTeardown = () => {
+      try {
+        doc.removeEventListener("keydown", blockSaveShortcut, true);
+        if (win) {
+          win.__ONLYOFFICE_SAVE_BLOCKED__ = false;
+        }
+      } catch {
+        // Frame may already be detached.
+      }
+    };
+  }
+
+  private cleanupEditorFrame() {
+    this.saveShortcutTeardown?.();
+    this.saveShortcutTeardown = null;
+    cleanupOnlyOfficeProxies(
+      this.getEditorFrameWindow() as OnlyOfficeProxyWindow | undefined,
+    );
   }
 
   /** 文档若自带 w:trackRevisions，OnlyOffice 默认会跟进入修订模式；接入层强制关闭录制。 */
@@ -865,6 +887,7 @@ export class EditorManager {
   }
 
   private teardownWordContentSync() {
+    this.wordContentSyncGeneration += 1;
     this.wordContentSyncTeardown?.();
     this.wordContentSyncTeardown = null;
     this.wordContentSyncPromise = null;
@@ -886,6 +909,7 @@ export class EditorManager {
       return this.wordContentSyncPromise;
     }
 
+    const generation = this.wordContentSyncGeneration;
     this.wordContentSyncPromise = (async () => {
       if (isOnlyOfficeCdnMode()) {
         await Promise.all([
@@ -899,6 +923,10 @@ export class EditorManager {
             CROSS_ORIGIN_EDITOR_COMMAND.REVISION_SUBSCRIBE,
           ),
         ]);
+
+        if (generation !== this.wordContentSyncGeneration) {
+          return;
+        }
 
         const unsubscribers = [
           subscribeCrossOriginEditorEvent(
@@ -997,6 +1025,11 @@ export class EditorManager {
         }),
       ]);
 
+      if (generation !== this.wordContentSyncGeneration) {
+        unsubscribers.forEach((unsubscribe) => unsubscribe?.());
+        return;
+      }
+
       this.wordContentSyncTeardown = () => {
         unsubscribers.forEach((unsubscribe) => unsubscribe?.());
       };
@@ -1004,7 +1037,9 @@ export class EditorManager {
       this.scheduleWordContentSync();
       api.asc_Recalculate?.();
     })().catch(() => {
-      this.teardownWordContentSync();
+      if (generation === this.wordContentSyncGeneration) {
+        this.teardownWordContentSync();
+      }
     });
 
     return this.wordContentSyncPromise;
@@ -1316,11 +1351,13 @@ export class EditorManager {
 
   private destroyDocEditorInstance() {
     this.disconnectConnector();
+    this.teardownWordContentSync();
+    this.cleanupEditorFrame();
+    this.server.disconnectSockets();
     this.editor?.destroyEditor?.();
     this.editor = null;
     this.comments.clear();
     this.revisions = [];
-    this.teardownWordContentSync();
   }
 
   /**
@@ -1673,12 +1710,14 @@ export class EditorManager {
     }
 
     if (!this.isLoadSessionActive(containerId, options.loadSession)) {
+      this.server.reset();
       return this;
     }
 
     await initializeOnlyOffice();
 
     if (!this.isLoadSessionActive(containerId, options.loadSession)) {
+      this.server.reset();
       return this;
     }
 
@@ -2607,12 +2646,15 @@ export class EditorManager {
     unregisterScopedIo(this.containerId);
     unregisterCrossOriginBridge(this.containerId);
     this.disconnectConnector();
+    this.cleanupEditorFrame();
     this.editor?.destroyEditor?.();
     this.editor = null;
     this.dirty = false;
+    this.media = {};
     this.comments.clear();
     this.revisions = [];
     this.server.reset();
+    this.logger.clear();
   }
 }
 
@@ -2650,10 +2692,26 @@ class EditorManagerFactory {
     return [this.defaultManager, ...this.managers.values()];
   }
 
+  hasActiveEditors(): boolean {
+    if (this.defaultManager.exists()) {
+      return true;
+    }
+    for (const manager of this.managers.values()) {
+      if (manager.exists()) {
+        return true;
+      }
+    }
+    return false;
+  }
+
   destroy(containerId: string) {
     const manager = this.managers.get(containerId);
     manager?.destroy();
     this.managers.delete(containerId);
+    this.loadSessions.delete(containerId);
+    if (!this.hasActiveEditors()) {
+      converter.releaseIfIdle();
+    }
   }
 
   destroyAll() {
@@ -2662,6 +2720,8 @@ class EditorManagerFactory {
       manager.destroy();
     }
     this.managers.clear();
+    this.loadSessions.clear();
+    converter.releaseIfIdle();
   }
 }
 export const editorManagerFactory = new EditorManagerFactory();

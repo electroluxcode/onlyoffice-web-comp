@@ -6,17 +6,40 @@ import { X2tConvertParams, X2tConvertResult } from "./types";
 import { getStaticResource, resolveSiteUrl, type StaticResource } from "../../const";
 import type { EditorLogger } from "./logger";
 
+const X2T_WORKER_IDLE_TERMINATE_MS = 5_000;
+const X2T_WORKER_MAX_CONVERSIONS = 3;
+const X2T_WASM_HEAP_RECYCLE_THRESHOLD_BYTES = 320 * 1024 * 1024;
+
+interface WorkerMeta {
+  wasmHeapBytes?: number;
+  usedPdfFonts?: boolean;
+}
+
+interface WorkerCallResult<T> {
+  payload: T;
+  meta?: WorkerMeta;
+}
+
 interface PendingMessage {
-  resolve: (value: any) => void;
+  resolve: (value: WorkerCallResult<any>) => void;
   reject: (error: Error) => void;
+  logger?: EditorLogger;
 }
 
 interface WorkerResponse {
   id: number;
   type: string;
   payload?: any;
+  meta?: WorkerMeta;
   error?: string;
   errorDetails?: unknown;
+}
+
+interface QueuedConvertTask {
+  params: X2tConvertParams;
+  logger?: EditorLogger;
+  resolve: (value: X2tConvertResult) => void;
+  reject: (error: Error) => void;
 }
 
 export class X2tConverter {
@@ -24,8 +47,11 @@ export class X2tConverter {
   private initPromise: Promise<void> | null = null;
   private messageId = 0;
   private pendingMessages = new Map<number, PendingMessage>();
+  private taskQueue: QueuedConvertTask[] = [];
+  private isProcessing = false;
+  private conversionsInWorker = 0;
+  private idleTimer: ReturnType<typeof setTimeout> | null = null;
   private resourceKey = "";
-  private logger?: EditorLogger;
 
   private getWorkerStaticResource(): StaticResource {
     const staticResource = getStaticResource();
@@ -66,13 +92,32 @@ export class X2tConverter {
     return ++this.messageId;
   }
 
+  private clearIdleTimer(): void {
+    if (this.idleTimer !== null) {
+      clearTimeout(this.idleTimer);
+      this.idleTimer = null;
+    }
+  }
+
+  private scheduleIdleTerminate(): void {
+    this.clearIdleTimer();
+    if (!this.worker) {
+      return;
+    }
+    this.idleTimer = setTimeout(() => {
+      this.idleTimer = null;
+      this.releaseIfIdle();
+    }, X2T_WORKER_IDLE_TERMINATE_MS);
+  }
+
   private logRaw(
+    logger: EditorLogger | undefined,
     level: "log" | "error",
     message: string,
     consoleArgs: unknown[],
   ) {
-    if (this.logger) {
-      this.logger.raw(level, "worker", message, consoleArgs);
+    if (logger) {
+      logger.raw(level, "worker", message, consoleArgs);
       return;
     }
     console[level](...consoleArgs);
@@ -81,7 +126,11 @@ export class X2tConverter {
   /**
    * @description 向 worker 发送请求并等待对应响应。
    */
-  private sendMessage<T>(type: string, payload?: any): Promise<T> {
+  private sendMessage<T>(
+    type: string,
+    payload?: any,
+    logger?: EditorLogger,
+  ): Promise<WorkerCallResult<T>> {
     return new Promise((resolve, reject) => {
       if (!this.worker) {
         reject(new Error("Worker not initialized"));
@@ -89,13 +138,34 @@ export class X2tConverter {
       }
 
       const id = this.getNextId();
-      this.pendingMessages.set(id, { resolve, reject });
+      this.pendingMessages.set(id, { resolve, reject, logger });
 
       /**
-       * @description 转换请求携带 ArrayBuffer 时使用 Transferable，减少主线程复制开销。
+       * @description 转换请求携带的所有克隆 ArrayBuffer 使用 Transferable，减少主线程复制开销。
        */
-      if (type === "convert" && payload?.data instanceof ArrayBuffer) {
-        this.worker.postMessage({ id, type, payload }, [payload.data]);
+      if (type === "convert" && payload) {
+        const transferables = new Set<Transferable>();
+        const collectBuffer = (value: unknown) => {
+          if (value instanceof ArrayBuffer) {
+            transferables.add(value);
+          } else if (
+            ArrayBuffer.isView(value) &&
+            value.buffer instanceof ArrayBuffer
+          ) {
+            transferables.add(value.buffer);
+          }
+        };
+        collectBuffer(payload.data);
+        collectBuffer(payload.pdfBin);
+        for (const map of [payload.media, payload.fonts, payload.themes]) {
+          if (map && typeof map === "object") {
+            Object.values(map).forEach(collectBuffer);
+          }
+        }
+        this.worker.postMessage(
+          { id, type, payload },
+          Array.from(transferables),
+        );
       } else {
         this.worker.postMessage({ id, type, payload });
       }
@@ -106,10 +176,12 @@ export class X2tConverter {
    * @description 处理 worker 返回的响应消息。
    */
   private handleWorkerMessage = (event: MessageEvent<WorkerResponse>) => {
-    const { id, type, payload, error, errorDetails } = event.data;
+    const { id, type, payload, meta, error, errorDetails } = event.data;
 
     if (type === "ready") {
-      this.logRaw("log", "worker ready", ["[X2tConverter] Worker ready"]);
+      this.logRaw(undefined, "log", "worker ready", [
+        "[X2tConverter] Worker ready",
+      ]);
       return;
     }
 
@@ -124,39 +196,39 @@ export class X2tConverter {
         errorDetails && typeof errorDetails === "object"
           ? { message: errorMessage, ...errorDetails }
           : { message: errorMessage };
-      if (this.logger) {
-        this.logger.error("worker", "worker request failed", details);
+      if (pending.logger) {
+        pending.logger.error("worker", "worker request failed", details);
       } else {
         console.error("[X2tConverter] Worker request failed:", details);
       }
       pending.reject(new Error(errorMessage));
     } else {
-      pending.resolve(payload);
+      pending.resolve({ payload, meta });
     }
   };
 
   /**
-   * @description 处理 worker 运行错误，并让所有等待中的请求失败。
+   * @description 处理 worker 运行错误，让所有等待中的请求失败并销毁损坏的 worker。
    */
   private handleWorkerError = (error: ErrorEvent) => {
-    this.logRaw("error", "worker error", [
+    const firstLogger = this.pendingMessages.values().next().value?.logger;
+    this.logRaw(firstLogger, "error", "worker error", [
       "[X2tConverter] Worker error:",
-      error,
+      error.message || error,
     ]);
 
     for (const [id, pending] of this.pendingMessages) {
       pending.reject(new Error(`Worker error: ${error.message}`));
       this.pendingMessages.delete(id);
     }
+
+    this.terminateWorkerOnly(firstLogger);
   };
 
   /**
    * @description 初始化 x2t worker；重复调用会复用同一个初始化 Promise。
    */
   public init(logger?: EditorLogger): Promise<void> {
-    if (logger) {
-      this.logger = logger;
-    }
     if (this.initPromise) {
       return this.initPromise;
     }
@@ -172,8 +244,11 @@ export class X2tConverter {
 
         this.worker.onmessage = this.handleWorkerMessage;
         this.worker.onerror = this.handleWorkerError;
+        this.conversionsInWorker = 0;
 
-        this.logRaw("log", "worker created", ["[X2tConverter] Worker created"]);
+        this.logRaw(logger, "log", "worker created", [
+          "[X2tConverter] Worker created",
+        ]);
         resolve();
       } catch (err) {
         this.initPromise = null;
@@ -185,94 +260,178 @@ export class X2tConverter {
   }
 
   /**
-   * @description 将文档从一种格式转换为另一种格式。
+   * @description 将文档从一种格式转换为另一种格式（通过 FIFO 队列串行执行，避免 /working 冲突）。
    */
-  public async convert({
-    data,
-    fileFrom,
-    fileTo,
-    formatFrom,
-    formatTo,
-    media,
-    pdfBin,
-    fonts,
-    fontAliases,
-    fontExportAliases,
-    themes,
-    csvEncoding,
-    csvDelimiter,
-    csvDelimiterChar,
-  }: X2tConvertParams, logger?: EditorLogger): Promise<X2tConvertResult> {
-    if (logger) {
-      this.logger = logger;
-    }
-    const staticResource = this.getWorkerStaticResource();
-    const resourceKey = JSON.stringify(staticResource.x2t);
-    if (this.worker && this.resourceKey && this.resourceKey !== resourceKey) {
-      this.terminate(logger);
-    }
-    this.resourceKey = resourceKey;
-
-    await this.init(logger);
-
-    const cloneMap = (map?: { [key: string]: Uint8Array }) => {
-      if (!map) return undefined;
-      return Object.fromEntries(
-        Object.entries(map).map(([key, value]) => [key, value.slice(0)])
-      );
-    };
-
-    /**
-     * @description 发送给 worker 前复制数据，避免转移原始调用方持有的 ArrayBuffer。
-     */
-    const dataClone = data.slice(0);
-
-    const payload = {
-      data: dataClone,
-      fileFrom,
-      fileTo,
-      formatFrom,
-      formatTo,
-      media: cloneMap(media),
-      pdfBin: pdfBin?.slice(0),
-      fonts: cloneMap(fonts),
-      fontAliases,
-      fontExportAliases,
-      themes: cloneMap(themes),
-      csvEncoding,
-      csvDelimiter,
-      csvDelimiterChar,
-      staticResource,
-    };
-    this.logger?.worker("convert", {
-      fileFrom,
-      fileTo,
-      formatFrom,
-      formatTo,
+  public convert(
+    params: X2tConvertParams,
+    logger?: EditorLogger,
+  ): Promise<X2tConvertResult> {
+    this.clearIdleTimer();
+    return new Promise<X2tConvertResult>((resolve, reject) => {
+      this.taskQueue.push({ params, logger, resolve, reject });
+      void this.processQueue();
     });
-    return this.sendMessage<X2tConvertResult>("convert", payload);
+  }
+
+  private async processQueue(): Promise<void> {
+    if (this.isProcessing) {
+      return;
+    }
+
+    this.isProcessing = true;
+    try {
+      while (this.taskQueue.length > 0) {
+        const task = this.taskQueue.shift()!;
+        const {
+          data,
+          fileFrom,
+          fileTo,
+          formatFrom,
+          formatTo,
+          media,
+          pdfBin,
+          fonts,
+          fontAliases,
+          fontExportAliases,
+          themes,
+          csvEncoding,
+          csvDelimiter,
+          csvDelimiterChar,
+        } = task.params;
+
+        let failed = false;
+        let meta: WorkerMeta | undefined;
+
+        try {
+          const staticResource = this.getWorkerStaticResource();
+          const resourceKey = JSON.stringify(staticResource.x2t);
+          if (
+            this.worker &&
+            this.resourceKey &&
+            this.resourceKey !== resourceKey
+          ) {
+            this.terminateWorkerOnly(task.logger);
+          }
+          this.resourceKey = resourceKey;
+
+          await this.init(task.logger);
+
+          const cloneMap = (map?: { [key: string]: Uint8Array }) => {
+            if (!map) return undefined;
+            return Object.fromEntries(
+              Object.entries(map).map(([key, value]) => [key, value.slice(0)]),
+            );
+          };
+
+          /**
+           * @description 发送给 worker 前复制数据，避免转移原始调用方持有的 ArrayBuffer。
+           */
+          const dataClone = data.slice(0);
+
+          const payload = {
+            data: dataClone,
+            fileFrom,
+            fileTo,
+            formatFrom,
+            formatTo,
+            media: cloneMap(media),
+            pdfBin: pdfBin?.slice(0),
+            fonts: cloneMap(fonts),
+            fontAliases,
+            fontExportAliases,
+            themes: cloneMap(themes),
+            csvEncoding,
+            csvDelimiter,
+            csvDelimiterChar,
+            staticResource,
+          };
+          task.logger?.worker("convert", {
+            fileFrom,
+            fileTo,
+            formatFrom,
+            formatTo,
+          });
+          this.conversionsInWorker += 1;
+          const response = await this.sendMessage<X2tConvertResult>(
+            "convert",
+            payload,
+            task.logger,
+          );
+          meta = response.meta;
+          task.resolve(response.payload);
+        } catch (error) {
+          failed = true;
+          task.reject(
+            error instanceof Error ? error : new Error(String(error)),
+          );
+        }
+
+        const shouldRecycle =
+          failed ||
+          Boolean(meta?.usedPdfFonts) ||
+          (meta?.wasmHeapBytes ?? 0) >= X2T_WASM_HEAP_RECYCLE_THRESHOLD_BYTES ||
+          this.conversionsInWorker >= X2T_WORKER_MAX_CONVERSIONS;
+        if (shouldRecycle && this.worker) {
+          this.terminateWorkerOnly(task.logger);
+        }
+      }
+    } finally {
+      this.isProcessing = false;
+      if (this.worker && this.taskQueue.length === 0) {
+        this.scheduleIdleTerminate();
+      }
+    }
+  }
+
+  private terminateWorkerOnly(logger?: EditorLogger): void {
+    if (!this.worker) {
+      this.initPromise = null;
+      this.conversionsInWorker = 0;
+      this.resourceKey = "";
+      return;
+    }
+
+    for (const [id, pending] of this.pendingMessages) {
+      pending.reject(new Error("Worker terminated"));
+      this.pendingMessages.delete(id);
+    }
+
+    this.worker.terminate();
+    this.worker = null;
+    this.initPromise = null;
+    this.conversionsInWorker = 0;
+    this.resourceKey = "";
+    this.logRaw(logger, "log", "worker terminated", [
+      "[X2tConverter] Worker terminated",
+    ]);
+  }
+
+  /**
+   * @description 空闲时主动释放 x2t worker，回收 WASM 堆与字体缓存内存。
+   */
+  public releaseIfIdle(logger?: EditorLogger): void {
+    if (
+      !this.isProcessing &&
+      this.taskQueue.length === 0 &&
+      this.pendingMessages.size === 0
+    ) {
+      this.clearIdleTimer();
+      this.terminateWorkerOnly(logger);
+    }
   }
 
   /**
    * @description 终止 worker 并释放关联资源。
    */
   public terminate(logger?: EditorLogger): void {
-    if (logger) {
-      this.logger = logger;
-    }
-    if (this.worker) {
-      for (const [id, pending] of this.pendingMessages) {
-        pending.reject(new Error("Worker terminated"));
-        this.pendingMessages.delete(id);
+    this.clearIdleTimer();
+    if (this.taskQueue.length > 0) {
+      const queued = this.taskQueue.splice(0);
+      for (const task of queued) {
+        task.reject(new Error("Worker terminated"));
       }
-
-      this.worker.terminate();
-      this.worker = null;
-      this.initPromise = null;
-      this.logRaw("log", "worker terminated", [
-        "[X2tConverter] Worker terminated",
-      ]);
     }
+    this.terminateWorkerOnly(logger);
   }
 
   /**

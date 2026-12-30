@@ -36,6 +36,7 @@ import { getOnlyOfficeMimeType } from "../util/document-file";
 import { downloadBlob } from "../util/download";
 import { initializeOnlyOffice } from "../util/initialize";
 import { convertBinToDocument } from "../util/x2t";
+import { converter } from "../internal/editor/x2t";
 import type { User } from "../internal/editor/types";
 import { EditorManager, editorManagerFactory } from "./editor-manager";
 import {
@@ -365,6 +366,9 @@ export class OnlyOfficeManager {
     this.editor.destroy();
     clearDocumentObj(this.containerId);
     this.ready = false;
+    if (!editorManagerFactory.hasActiveEditors()) {
+      converter.releaseIfIdle();
+    }
   }
 }
 
@@ -404,11 +408,13 @@ export class OnlyOfficeManagerFactory {
   destroy(containerId: string) {
     this.managers.get(containerId)?.destroy();
     this.managers.delete(containerId);
+    editorManagerFactory.destroy(containerId);
   }
 
   destroyAll() {
-    for (const manager of this.managers.values()) {
+    for (const [containerId, manager] of this.managers.entries()) {
       manager.destroy();
+      editorManagerFactory.destroy(containerId);
     }
     this.managers.clear();
   }

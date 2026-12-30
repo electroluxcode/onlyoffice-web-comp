@@ -60,6 +60,15 @@ export const OFFICE_THEME_OPTIONS: ReadonlyArray<{
 /** 只读 ↔ 编辑切换时，loading 最少展示时长（ms） */
 export const READONLY_SWITCH_MIN_DELAY_MS = 200;
 
+/** 编辑器日志的默认保留条数和详情截断上限 */
+export const EDITOR_LOG_LIMITS = {
+  DEFAULT_MAX_ENTRIES: 300,
+  MAX_STRING_LENGTH: 2048,
+  MAX_ARRAY_ITEMS: 20,
+  MAX_OBJECT_KEYS: 20,
+  MAX_DEPTH: 3,
+} as const;
+
 export type OfficeXmlEventConfig = {
   isEnable?: boolean;
   limitBytes?: number;
