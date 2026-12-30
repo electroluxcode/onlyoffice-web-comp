@@ -1,3 +1,5 @@
+import { EDITOR_LOG_LIMITS } from "../../const";
+
 export type EditorLogLevel = "log" | "info" | "warn" | "error";
 
 export type EditorLogCategory = "socket" | "download" | "worker" | "operation";
@@ -13,12 +15,6 @@ export type EditorLogEntry = {
 
 type ConsoleMethod = (...args: unknown[]) => void;
 
-const DEFAULT_MAX_LOG_ENTRIES = 300;
-const MAX_LOG_STRING_LENGTH = 2048;
-const MAX_LOG_ARRAY_ITEMS = 20;
-const MAX_LOG_OBJECT_KEYS = 20;
-const MAX_LOG_DEPTH = 3;
-
 function sanitizeLogValue(
   value: unknown,
   depth = 0,
@@ -28,7 +24,7 @@ function sanitizeLogValue(
     return value;
   }
   if (typeof value === "string") {
-    return value.length > MAX_LOG_STRING_LENGTH
+    return value.length > EDITOR_LOG_LIMITS.MAX_STRING_LENGTH
       ? `${value.slice(0, 256)}... (${value.length} chars)`
       : value;
   }
@@ -83,28 +79,28 @@ function sanitizeLogValue(
   if (seen.has(value)) {
     return "[Circular]";
   }
-  if (depth >= MAX_LOG_DEPTH) {
+  if (depth >= EDITOR_LOG_LIMITS.MAX_DEPTH) {
     return Array.isArray(value) ? `[Array(${value.length})]` : "[Object]";
   }
   seen.add(value);
   if (Array.isArray(value)) {
     const items: unknown[] = [];
-    const limit = Math.min(value.length, MAX_LOG_ARRAY_ITEMS);
+    const limit = Math.min(value.length, EDITOR_LOG_LIMITS.MAX_ARRAY_ITEMS);
     for (let i = 0; i < limit; i += 1) {
       items.push(sanitizeLogValue(value[i], depth + 1, seen));
     }
-    if (value.length > MAX_LOG_ARRAY_ITEMS) {
-      items.push(`... (${value.length - MAX_LOG_ARRAY_ITEMS} more)`);
+    if (value.length > limit) {
+      items.push(`... (${value.length - limit} more)`);
     }
     return items;
   }
   const keys = Object.keys(record);
   const result: Record<string, unknown> = {};
-  for (const key of keys.slice(0, MAX_LOG_OBJECT_KEYS)) {
+  for (const key of keys.slice(0, EDITOR_LOG_LIMITS.MAX_OBJECT_KEYS)) {
     result[key] = sanitizeLogValue(record[key], depth + 1, seen);
   }
-  if (keys.length > MAX_LOG_OBJECT_KEYS) {
-    result._truncatedKeys = keys.length - MAX_LOG_OBJECT_KEYS;
+  if (keys.length > EDITOR_LOG_LIMITS.MAX_OBJECT_KEYS) {
+    result._truncatedKeys = keys.length - EDITOR_LOG_LIMITS.MAX_OBJECT_KEYS;
   }
   return result;
 }
@@ -115,7 +111,7 @@ export class EditorLogger {
 
   constructor(
     private readonly editorId: string,
-    private readonly maxEntries = DEFAULT_MAX_LOG_ENTRIES,
+    private readonly maxEntries: number = EDITOR_LOG_LIMITS.DEFAULT_MAX_ENTRIES,
   ) {}
 
   private getConsoleMethod(level: EditorLogLevel): ConsoleMethod {
