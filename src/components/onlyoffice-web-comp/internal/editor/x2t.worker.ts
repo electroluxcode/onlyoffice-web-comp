@@ -478,6 +478,12 @@ async function initX2t(params?: X2tConvertParams): Promise<void> {
     x2t.onRuntimeInitialized = () => resolve();
   });
 
+  // wasmBinary (62+ MB) is only needed during WebAssembly instantiation.
+  (self as unknown as { wasmBinary?: ArrayBuffer | null }).wasmBinary = null;
+  if (x2t && "wasmBinary" in x2t) {
+    x2t.wasmBinary = null;
+  }
+
   try {
     x2t.FS.mkdir("/working");
     x2t.FS.mkdir("/working/media");
@@ -488,6 +494,19 @@ async function initX2t(params?: X2tConvertParams): Promise<void> {
   }
 
   console.log("[x2t.worker] Initialized successfully");
+}
+
+function getWasmHeapBytes(): number {
+  const globalScope = self as unknown as {
+    wasmMemory?: WebAssembly.Memory;
+    HEAPU8?: Uint8Array;
+  };
+  return (
+    globalScope.wasmMemory?.buffer?.byteLength ??
+    globalScope.HEAPU8?.byteLength ??
+    x2t?.HEAPU8?.byteLength ??
+    0
+  );
 }
 
 /**
@@ -507,19 +526,37 @@ async function ensureInit(params?: X2tConvertParams): Promise<void> {
 }
 
 /**
- * @description 转换完成后清理临时文件。
+ * @description 同步清空 /working 下的所有临时文件（保留 media/fonts/themes 子目录）。
  */
-function cleanupFiles(files: string[]): void {
-  for (const file of files) {
-    try {
-      x2t.FS.unlink(file);
-    } catch (err) {
-      console.error(err);
-    }
-  }
+function cleanWorkingDirectory(): void {
   cleanMedia();
   cleanFonts();
   cleanThemes();
+  try {
+    const entries = x2t.FS.readdir("/working");
+    for (const entry of entries) {
+      if (
+        entry === "." ||
+        entry === ".." ||
+        entry === "media" ||
+        entry === "fonts" ||
+        entry === "themes"
+      ) {
+        continue;
+      }
+
+      const path = `/working/${entry}`;
+      const stat = x2t.FS.stat(path);
+      if (x2t.FS.isDir(stat.mode)) {
+        cleanDirectoryFiles(path);
+        x2t.FS.rmdir(path);
+      } else {
+        x2t.FS.unlink(path);
+      }
+    }
+  } catch (err) {
+    console.error(err);
+  }
 }
 
 type SerializedWorkerError = {
@@ -851,6 +888,16 @@ ${content}
   }
 }
 
+interface WorkerConvertMeta {
+  wasmHeapBytes: number;
+  usedPdfFonts: boolean;
+}
+
+interface WorkerConvertOutput {
+  result: X2tConvertResult;
+  meta: WorkerConvertMeta;
+}
+
 /**
  * @description 将文档从一种格式转换为另一种格式。
  */
@@ -870,7 +917,7 @@ async function convert({
   csvDelimiter,
   csvDelimiterChar,
   staticResource,
-}: X2tConvertParams): Promise<X2tConvertResult> {
+}: X2tConvertParams): Promise<WorkerConvertOutput> {
   let preparedData = data;
   if (preparedData) {
     preparedData = await sanitizeDocxForX2t(preparedData, fileFrom);
@@ -878,10 +925,6 @@ async function convert({
   }
   const fromPath = "/working/" + fileFrom;
   const toPath = "/working/" + fileTo;
-  const files = [fromPath, toPath, xmlPath];
-  if (pdfBin?.byteLength) {
-    files.push("/working/pdf.bin");
-  }
 
   const needsPdfFonts =
     Boolean(pdfBin?.byteLength) ||
@@ -913,102 +956,110 @@ async function convert({
     }
   }
 
-  writeFonts(allFonts);
-  writePdfBin(pdfBin);
-
-  writeInputs({
-    fileFrom: fromPath,
-    fileTo: toPath,
-    formatFrom,
-    formatTo,
-    data: preparedData,
-    media,
-    themes,
-    pdfBin,
-    csvEncoding,
-    csvDelimiter,
-    csvDelimiterChar,
-  });
-
-  if (
-    fileFrom.endsWith(".doc") ||
-    formatFrom == AvsFileType.AVS_FILE_DOCUMENT_DOC
-  ) {
-    const viaPath = fromPath + ".docx";
-    try {
-      const pathInfo = x2t.FS.analyzePath(viaPath);
-      if (pathInfo.exists) {
-        x2t.FS.unlink(viaPath);
-      }
-    } catch (err) {}
-    writeInputs({
-      fileFrom: fromPath,
-      fileTo: viaPath,
-      formatFrom: AvsFileType.AVS_FILE_DOCUMENT_DOC,
-      formatTo: AvsFileType.AVS_FILE_DOCUMENT_DOCX,
-      data: null as never,
-    });
-    x2t.ccall("main1", ["number"], ["string"], [xmlPath]);
-    writeInputs({
-      fileFrom: viaPath,
-      fileTo: toPath,
-      formatFrom: AvsFileType.AVS_FILE_DOCUMENT_DOCX,
-      formatTo,
-      data: null as never,
-    });
-    files.push(viaPath);
-  }
-
-  try {
-    const pathInfo = x2t.FS.analyzePath(toPath);
-    if (pathInfo.exists) {
-      x2t.FS.unlink(toPath);
-    }
-  } catch (err) {}
-
-  try {
-    x2t.ccall("main1", ["number"], ["string"], [xmlPath]);
-  } catch (e) {
-    console.error("ccall", e);
-  }
-
   let output: Uint8Array | null = null;
   let readOutputError: SerializedWorkerError | undefined;
+  let outputMedia: { [key: string]: Uint8Array } = {};
+  let outputThemes: { [key: string]: Uint8Array } = {};
+
   try {
-    output = x2t.FS.readFile(toPath);
-    if (output && fileTo === "Editor.bin" && fontAliases) {
-      output = restoreEditorBinFontNames(output, fontAliases);
-    }
-    if (output && hasOfficeZipExtension(fileTo) && fontExportAliases) {
-      const restored = await rewriteZipFontNames(
-        output.slice(0).buffer,
-        fileTo,
-        fontExportAliases,
-      );
-      output = new Uint8Array(restored);
-    }
-  } catch (e) {
-    console.error("[x2t.worker] read output failed:", e);
-    readOutputError = serializeWorkerError(e);
-  }
+    writeFonts(allFonts);
+    writePdfBin(pdfBin);
 
-  if (!output) {
-    throw new X2tWorkerError("x2t conversion produced no output", {
-      stage: "read-output",
-      fileFrom,
-      fileTo,
-      readOutputError,
+    writeInputs({
+      fileFrom: fromPath,
+      fileTo: toPath,
+      formatFrom,
+      formatTo,
+      data: preparedData,
+      media,
+      themes,
+      pdfBin,
+      csvEncoding,
+      csvDelimiter,
+      csvDelimiterChar,
     });
+
+    if (
+      fileFrom.endsWith(".doc") ||
+      formatFrom == AvsFileType.AVS_FILE_DOCUMENT_DOC
+    ) {
+      const viaPath = fromPath + ".docx";
+      try {
+        const pathInfo = x2t.FS.analyzePath(viaPath);
+        if (pathInfo.exists) {
+          x2t.FS.unlink(viaPath);
+        }
+      } catch (err) {}
+      writeInputs({
+        fileFrom: fromPath,
+        fileTo: viaPath,
+        formatFrom: AvsFileType.AVS_FILE_DOCUMENT_DOC,
+        formatTo: AvsFileType.AVS_FILE_DOCUMENT_DOCX,
+        data: null as never,
+      });
+      x2t.ccall("main1", ["number"], ["string"], [xmlPath]);
+      writeInputs({
+        fileFrom: viaPath,
+        fileTo: toPath,
+        formatFrom: AvsFileType.AVS_FILE_DOCUMENT_DOCX,
+        formatTo,
+        data: null as never,
+      });
+    }
+
+    try {
+      const pathInfo = x2t.FS.analyzePath(toPath);
+      if (pathInfo.exists) {
+        x2t.FS.unlink(toPath);
+      }
+    } catch (err) {}
+
+    try {
+      x2t.ccall("main1", ["number"], ["string"], [xmlPath]);
+    } catch (e) {
+      console.error("ccall", e);
+    }
+
+    try {
+      output = x2t.FS.readFile(toPath);
+      if (output && fileTo === "Editor.bin" && fontAliases) {
+        output = restoreEditorBinFontNames(output, fontAliases);
+      }
+      if (output && hasOfficeZipExtension(fileTo) && fontExportAliases) {
+        const restored = await rewriteZipFontNames(
+          output.slice(0).buffer,
+          fileTo,
+          fontExportAliases,
+        );
+        output = new Uint8Array(restored);
+      }
+    } catch (e) {
+      console.error("[x2t.worker] read output failed:", e);
+      readOutputError = serializeWorkerError(e);
+    }
+
+    if (!output) {
+      throw new X2tWorkerError("x2t conversion produced no output", {
+        stage: "read-output",
+        fileFrom,
+        fileTo,
+        readOutputError,
+      });
+    }
+
+    outputMedia = readMedia();
+    outputThemes = readDirectoryFiles("/working/themes", "themes");
+  } finally {
+    cleanWorkingDirectory();
   }
 
-  const outputMedia = readMedia();
-  const outputThemes = readDirectoryFiles("/working/themes", "themes");
-
-  setTimeout(() => {
-    cleanupFiles(files);
-  });
-
-  return { output, media: outputMedia, themes: outputThemes };
+  return {
+    result: { output, media: outputMedia, themes: outputThemes },
+    meta: {
+      wasmHeapBytes: getWasmHeapBytes(),
+      usedPdfFonts: needsPdfFonts,
+    },
+  };
 }
 
 /**
@@ -1030,22 +1081,34 @@ self.onmessage = async (event: MessageEvent<WorkerMessage>) => {
     switch (type) {
       case "convert": {
         await ensureInit(payload);
-        const result = await convert(payload);
+        const { result, meta } = await convert(payload);
 
         /**
-         * @description 使用 Transferable 返回大块二进制结果，降低复制成本。
+         * @description 使用 Transferable 返回大块二进制结果，降低复制成本；绝不转移 wasmMemory。
          */
-        const transferables: Transferable[] = [];
-        if (result.output) {
-          transferables.push(result.output.buffer);
-        }
-        Object.values(result.media).forEach((m) =>
-          transferables.push(m.buffer),
-        );
+        const wasmBuffer = (
+          self as unknown as { wasmMemory?: WebAssembly.Memory }
+        ).wasmMemory?.buffer;
+        const transferables = new Set<Transferable>();
+        const addTransferable = (arr?: Uint8Array | null) => {
+          if (!arr) return;
+          const buffer = arr.buffer;
+          if (
+            buffer instanceof ArrayBuffer &&
+            buffer !== wasmBuffer &&
+            arr.byteOffset === 0 &&
+            arr.byteLength === buffer.byteLength
+          ) {
+            transferables.add(buffer);
+          }
+        };
+        addTransferable(result.output);
+        Object.values(result.media).forEach(addTransferable);
+        Object.values(result.themes ?? {}).forEach(addTransferable);
 
         self.postMessage(
-          { id, type: "convert:done", payload: result },
-          { transfer: transferables },
+          { id, type: "convert:done", payload: result, meta },
+          { transfer: Array.from(transferables) },
         );
         break;
       }

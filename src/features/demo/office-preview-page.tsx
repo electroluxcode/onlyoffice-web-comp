@@ -285,6 +285,10 @@ export function OfficePreviewPage({
       if (!manager) {
         throw new Error("Editor is not initialized");
       }
+      if (connectorRef.current?.isConnected) {
+        connectorRef.current.disconnect();
+      }
+      connectorRef.current = null;
       await manager.openDocument({
         fileName,
         file,

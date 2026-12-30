@@ -16,6 +16,20 @@ export interface MockSocketOptions {
   logger?: EditorLogger;
 }
 
+function summarizeMockSocketArgs(args: unknown[]) {
+  const first = args[0];
+  const type =
+    first && typeof first === "object" && "type" in first
+      ? String((first as { type?: unknown }).type ?? "")
+      : typeof first === "string"
+        ? first.slice(0, 64)
+        : undefined;
+  return {
+    argCount: args.length,
+    ...(type ? { type } : {}),
+  };
+}
+
 /**
  * @description 基于内部 EventEmitter 模拟 socket.io-client 的最小运行时。
  */
@@ -74,6 +88,8 @@ export class MockSocket<
 
   private _clientEmitter = new EventEmitter();
   private _serverEmitter = new EventEmitter();
+  private _connectTimer: ReturnType<typeof setTimeout> | null = null;
+  private _disposed = false;
 
   private _debug: boolean;
   private _logger?: EditorLogger;
@@ -86,13 +102,20 @@ export class MockSocket<
     }
   }
 
-  private _log(...args: any[]): void {
+  private _log(action: string, ...args: any[]): void {
+    const summary = summarizeMockSocketArgs(args);
     if (this._logger) {
-      this._logger.raw("log", "socket", "mock socket", ["[MockSocket]", ...args]);
+      this._logger.raw(
+        "log",
+        "socket",
+        "mock socket",
+        ["[MockSocket]", action, summary],
+        summary,
+      );
       return;
     }
     if (this._debug) {
-      console.log("[MockSocket]", ...args);
+      console.log("[MockSocket]", action, summary);
     }
   }
 
@@ -106,10 +129,21 @@ export class MockSocket<
    * @description 模拟连接建立并生成新的 session id。
    */
   connect() {
+    if (this._disposed) {
+      return this;
+    }
+    if (this._connectTimer !== null) {
+      clearTimeout(this._connectTimer);
+      this._connectTimer = null;
+    }
     this.connected = true;
     this.disconnected = false;
     this.id = Math.random().toString(36).substring(2, 15);
-    setTimeout(() => {
+    this._connectTimer = setTimeout(() => {
+      this._connectTimer = null;
+      if (!this.connected || this._disposed) {
+        return;
+      }
       this._trigger("connect");
       MockSocket._staticEmitter.emit("connect", { socket: this });
     }, 0);
@@ -117,6 +151,10 @@ export class MockSocket<
   }
 
   disconnect() {
+    if (this._connectTimer !== null) {
+      clearTimeout(this._connectTimer);
+      this._connectTimer = null;
+    }
     this.connected = false;
     this.disconnected = true;
     this._trigger("disconnect");
@@ -126,6 +164,23 @@ export class MockSocket<
 
   close(): this {
     return this.disconnect();
+  }
+
+  /**
+   * @description 销毁 socket，清空双向事件监听与 logger 引用，避免保留已卸载 iframe。
+   */
+  dispose(): void {
+    this._disposed = true;
+    this.connected = false;
+    this.disconnected = true;
+    this.active = false;
+    if (this._connectTimer !== null) {
+      clearTimeout(this._connectTimer);
+      this._connectTimer = null;
+    }
+    this._clientEmitter.removeAllListeners();
+    this._serverEmitter.removeAllListeners();
+    this._logger = undefined;
   }
 
   /**
@@ -196,9 +251,10 @@ export class MockSocket<
   ): this {
     this._log(`emit: ${event}`, ...args);
 
-    if (!this.connected) return this;
+    if (!this.connected || this._disposed) return this;
 
     const processEmit = async () => {
+      if (!this.connected || this._disposed) return;
       this._serverEmitter.emit(event, ...args);
     };
 
@@ -378,6 +434,7 @@ export function createXHRProxy(
       this._requestBody = body;
 
       if (options.shouldBypass?.(this._requestUrl, this._requestMethod)) {
+        this._requestBody = null;
         super.send(body);
         return;
       }
@@ -391,6 +448,9 @@ export function createXHRProxy(
         .catch((err) => {
           console.error("ProxyXMLHttpRequest middleware error:", err);
           super.send(body);
+        })
+        .finally(() => {
+          this._requestBody = null;
         });
     }
 
@@ -409,14 +469,27 @@ export function createXHRProxy(
         }
 
         request = new Request(this._requestUrl, reqInit);
+        const originalBody = this._requestBody;
+        const bodyBytes =
+          originalBody instanceof ArrayBuffer
+            ? originalBody.byteLength
+            : ArrayBuffer.isView(originalBody)
+              ? originalBody.byteLength
+              : typeof Blob !== "undefined" && originalBody instanceof Blob
+                ? originalBody.size
+                : typeof originalBody === "string"
+                  ? originalBody.length
+                  : 0;
         console.log("ProxyXHR created request:", {
           url: this._requestUrl,
           method: request.method,
           hasBody: !!request.body,
-          originalBody: this._requestBody,
+          bodyBytes,
         });
       } catch (e) {
         return false;
+      } finally {
+        this._requestBody = null;
       }
 
       for (const mw of ProxyXMLHttpRequest._middlewares) {
@@ -686,7 +759,10 @@ export type OnlyOfficeProxyWindow = Window & {
   __ONLYOFFICE_PROXIES_INSTALLED__?: boolean;
   __ONLYOFFICE_GETFILE_PATCHED__?: boolean;
   __ONLYOFFICE_PRINT_FRAME_PATCHED__?: boolean;
+  __ONLYOFFICE_CONSOLE_PATCHED__?: boolean;
   __ONLYOFFICE_PROXY_SERVER__?: EditorServer;
+  __ONLYOFFICE_PROXY_CLEANUP__?: () => void;
+  console: Console;
   HTMLIFrameElement: typeof HTMLIFrameElement;
   URL: typeof URL;
   XMLHttpRequest: typeof XMLHttpRequest;
@@ -754,23 +830,19 @@ function parseContentDispositionFileName(header: string | null) {
 
 function scheduleNamedDownloadPatch(
   win: OnlyOfficeProxyWindow,
-  server: EditorServer,
   retries = 100,
 ) {
-  if (win.__ONLYOFFICE_GETFILE_PATCHED__) {
+  if (win.__ONLYOFFICE_GETFILE_PATCHED__ || !win.__ONLYOFFICE_PROXY_SERVER__) {
     return;
   }
 
   if (win.AscCommon?.getFile) {
-    installNamedDownloadPatch(win, server);
+    installNamedDownloadPatch(win);
     return;
   }
 
   if (retries > 0) {
-    win.setTimeout(
-      () => scheduleNamedDownloadPatch(win, server, retries - 1),
-      50,
-    );
+    win.setTimeout(() => scheduleNamedDownloadPatch(win, retries - 1), 50);
   }
 }
 
@@ -794,11 +866,7 @@ function triggerBlobDownload(win: Window, blob: Blob, fileName: string) {
 /**
  * @description mock cache URL 无法通过 iframe 下载携带文件名，改为 fetch + <a download>。
  */
-function installNamedDownloadPatch(
-  win: OnlyOfficeProxyWindow,
-  server: EditorServer,
-) {
-  win.__ONLYOFFICE_PROXY_SERVER__ = server;
+function installNamedDownloadPatch(win: OnlyOfficeProxyWindow) {
   const ascCommon = win.AscCommon;
   if (!ascCommon?.getFile || win.__ONLYOFFICE_GETFILE_PATCHED__) {
     return;
@@ -839,12 +907,12 @@ function installNamedDownloadPatch(
       .catch((err) => {
         console.warn("[OnlyOffice] named download fetch failed:", err);
         const outputName = extractOutputNameFromCacheUrl(url);
-        const currentServer = win.__ONLYOFFICE_PROXY_SERVER__ ?? server;
+        const currentServer = win.__ONLYOFFICE_PROXY_SERVER__;
         const blobUrl = outputName
-          ? currentServer.getStoredOutputUrl(outputName)
+          ? currentServer?.getStoredOutputUrl(outputName) ?? null
           : null;
         const fileName =
-          (outputName && currentServer.getStoredOutputFileName(outputName)) ||
+          (outputName && currentServer?.getStoredOutputFileName(outputName)) ||
           fallbackName;
         if (blobUrl) {
           void fetchFile(blobUrl)
@@ -868,10 +936,7 @@ function installNamedDownloadPatch(
  * The mock cache URL is only handled by our proxy middleware, so translate it
  * to a Blob URL before the browser attempts the navigation.
  */
-function installPrintFramePatch(
-  win: OnlyOfficeProxyWindow,
-  server: EditorServer,
-) {
+function installPrintFramePatch(win: OnlyOfficeProxyWindow) {
   if (win.__ONLYOFFICE_PRINT_FRAME_PATCHED__) {
     return;
   }
@@ -895,7 +960,7 @@ function installPrintFramePatch(
     set(value: string) {
       const outputName = extractOutputNameFromCacheUrl(value);
       const blobUrl = outputName
-        ? server.getStoredOutputUrl(outputName)
+        ? win.__ONLYOFFICE_PROXY_SERVER__?.getStoredOutputUrl(outputName) ?? null
         : null;
 
       if (!blobUrl || !value.includes("/cache/files/")) {
@@ -929,6 +994,75 @@ function installPrintFramePatch(
   win.__ONLYOFFICE_PRINT_FRAME_PATCHED__ = true;
 }
 
+const MAX_IFRAME_CONSOLE_STRING_LENGTH = 2048;
+const MAX_IFRAME_CONSOLE_JSON_LENGTH = 1024;
+const IFRAME_CONSOLE_METHODS = ["log", "info", "debug", "warn", "error"] as const;
+
+function formatIframeConsoleArg(arg: unknown): unknown {
+  if (
+    arg == null ||
+    typeof arg === "number" ||
+    typeof arg === "boolean"
+  ) {
+    return arg;
+  }
+  if (typeof arg === "string") {
+    return arg.length > MAX_IFRAME_CONSOLE_STRING_LENGTH
+      ? `${arg.slice(0, MAX_IFRAME_CONSOLE_STRING_LENGTH)}... (${arg.length} chars)`
+      : arg;
+  }
+  if (typeof arg === "object") {
+    const record = arg as Record<string, unknown>;
+    if (
+      arg instanceof Error ||
+      (typeof record.message === "string" &&
+        (typeof record.name === "string" || typeof record.stack === "string"))
+    ) {
+      return String(
+        record.stack || `${record.name ?? "Error"}: ${record.message}`,
+      );
+    }
+    try {
+      const json = JSON.stringify(arg);
+      if (json === undefined) {
+        return String(arg);
+      }
+      return json.length > MAX_IFRAME_CONSOLE_JSON_LENGTH
+        ? `${json.slice(0, MAX_IFRAME_CONSOLE_JSON_LENGTH)}...`
+        : json;
+    } catch {
+      return String(arg);
+    }
+  }
+  return String(arg);
+}
+
+/**
+ * @description OnlyOffice SDK (e.g. e.prototype.pLi) logs raw iframe-realm objects
+ * directly to console.log; Chromium's DevTools/CDP console buffer then pins the
+ * entire detached iframe NativeContext forever. Format args to primitives first.
+ */
+function installConsoleLeakGuard(win: OnlyOfficeProxyWindow) {
+  if (win.__ONLYOFFICE_CONSOLE_PATCHED__ || !win.console) {
+    return;
+  }
+
+  for (const method of IFRAME_CONSOLE_METHODS) {
+    const targetMethod = window.console[method];
+    if (typeof targetMethod !== "function") {
+      continue;
+    }
+    win.console[method] = (...args: unknown[]) => {
+      targetMethod.apply(
+        window.console,
+        args.map((arg) => formatIframeConsoleArg(arg)),
+      );
+    };
+  }
+
+  win.__ONLYOFFICE_CONSOLE_PATCHED__ = true;
+}
+
 export function installOnlyOfficeProxies(
   win: OnlyOfficeProxyWindow,
   server: EditorServer,
@@ -936,10 +1070,11 @@ export function installOnlyOfficeProxies(
   options: InstallOnlyOfficeProxyOptions = {},
 ) {
   win.__ONLYOFFICE_PROXY_SERVER__ = server;
+  installConsoleLeakGuard(win);
 
   if (win.__ONLYOFFICE_PROXIES_INSTALLED__) {
-    scheduleNamedDownloadPatch(win, server);
-    installPrintFramePatch(win, server);
+    scheduleNamedDownloadPatch(win);
+    installPrintFramePatch(win);
     return;
   }
 
@@ -972,8 +1107,36 @@ export function installOnlyOfficeProxies(
 
   Object.assign(win, patches);
   win.__ONLYOFFICE_PROXIES_INSTALLED__ = true;
-  scheduleNamedDownloadPatch(win, server);
-  installPrintFramePatch(win, server);
+  win.__ONLYOFFICE_PROXY_CLEANUP__ = () => {
+    xhr.clearMiddlewares();
+    fetchProxy.clearMiddlewares();
+  };
+  scheduleNamedDownloadPatch(win);
+  installPrintFramePatch(win);
+}
+
+/**
+ * @description 断开 iframe 内代理中间件、桥接引用并释放 canvas 后备存储，避免 detached iframe 内存滞留。
+ */
+export function cleanupOnlyOfficeProxies(win?: OnlyOfficeProxyWindow) {
+  if (!win) {
+    return;
+  }
+
+  try {
+    win.__ONLYOFFICE_PROXY_CLEANUP__?.();
+    win.__ONLYOFFICE_PROXY_CLEANUP__ = undefined;
+    win.__ONLYOFFICE_PROXY_SERVER__ = undefined;
+    (win as ReporterHookWindow).__ONLYOFFICE_REPORTER_BRIDGE__ = undefined;
+    (win as { io?: unknown }).io = undefined;
+
+    win.document?.querySelectorAll("canvas").forEach((canvas) => {
+      canvas.width = 0;
+      canvas.height = 0;
+    });
+  } catch {
+    // Frame may already be detached or cross-origin.
+  }
 }
 
 export const REPORTER_HTML = "index.reporter.html";
@@ -1101,6 +1264,7 @@ const sessions = new Map<string, BridgeSession>();
 const pendingRequests = new Map<
   string,
   {
+    frameEditorId: string;
     resolve: (value: unknown) => void;
     reject: (reason?: unknown) => void;
     timer: number;
@@ -1208,9 +1372,11 @@ function detachSocket(session: BridgeSession) {
   if (!session.socket) {
     return;
   }
-  session.server.handleDisconnect({ socket: session.socket });
+  const socket = session.socket;
   session.socket = null;
   session.handshakeSent = false;
+  session.server.handleDisconnect({ socket });
+  socket.dispose();
 }
 
 async function handleHttpRequest(
@@ -1506,6 +1672,17 @@ export function unregisterCrossOriginBridge(frameEditorId: string) {
       ),
     );
   }
+  for (const [requestId, pending] of pendingRequests) {
+    if (pending.frameEditorId === frameEditorId) {
+      window.clearTimeout(pending.timer);
+      pendingRequests.delete(requestId);
+      pending.reject(
+        new Error(
+          `OnlyOffice cross-origin bridge was unregistered: ${frameEditorId}`,
+        ),
+      );
+    }
+  }
   editorEventSubscribers.delete(frameEditorId);
 }
 
@@ -1552,7 +1729,12 @@ export function callCrossOriginEditor(
           );
         }, timeout);
 
-        pendingRequests.set(requestId, { resolve, reject, timer });
+        pendingRequests.set(requestId, {
+          frameEditorId,
+          resolve,
+          reject,
+          timer,
+        });
         postToIframe(session, {
           type: CROSS_ORIGIN_BRIDGE_MESSAGE.EDITOR_COMMAND,
           frameEditorId,

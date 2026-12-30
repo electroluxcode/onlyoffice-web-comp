@@ -2,10 +2,25 @@ import { STATIC_RESOURCE } from "../const";
 
 let initializePromise: Promise<void> | null = null;
 let initializeApiUrl = "";
+const preloadedUrls = new Set<string>();
+let preloadCleanupTimer: number | null = null;
 
 type DocsApiWindow = Window & {
   DocsAPI?: unknown;
 };
+
+function removePreloadIframes() {
+  if (preloadCleanupTimer !== null) {
+    window.clearTimeout(preloadCleanupTimer);
+    preloadCleanupTimer = null;
+  }
+  document
+    .querySelectorAll<HTMLIFrameElement>("iframe[data-onlyoffice-preload]")
+    .forEach((iframe) => {
+      iframe.src = "about:blank";
+      iframe.remove();
+    });
+}
 
 function resetLoadedDocsApi(apiUrl: string) {
   if (!initializeApiUrl || initializeApiUrl === apiUrl) {
@@ -17,9 +32,8 @@ function resetLoadedDocsApi(apiUrl: string) {
       'script[src*="/web-apps/apps/api/documents/api.js"]',
     )
     .forEach((script) => script.remove());
-  document
-    .querySelectorAll<HTMLIFrameElement>("iframe[data-onlyoffice-preload]")
-    .forEach((iframe) => iframe.remove());
+  preloadedUrls.clear();
+  removePreloadIframes();
 
   try {
     delete (window as DocsApiWindow).DocsAPI;
@@ -29,14 +43,53 @@ function resetLoadedDocsApi(apiUrl: string) {
 }
 
 function preloadEditorFrame() {
-  if (document.querySelector(`iframe[data-onlyoffice-preload="${STATIC_RESOURCE.onlyoffice.preloadHtml}"]`)) {
+  const preloadUrl = STATIC_RESOURCE.onlyoffice.preloadUrl;
+  if (
+    preloadedUrls.has(preloadUrl) ||
+    document.querySelector(
+      `iframe[data-onlyoffice-preload="${STATIC_RESOURCE.onlyoffice.preloadHtml}"]`,
+    )
+  ) {
     return;
   }
 
+  preloadedUrls.add(preloadUrl);
   const iframe = document.createElement("iframe");
-  iframe.src = STATIC_RESOURCE.onlyoffice.preloadUrl;
+  iframe.src = preloadUrl;
   iframe.dataset.onlyofficePreload = STATIC_RESOURCE.onlyoffice.preloadHtml;
   iframe.className = "w-0 h-0 hidden absolute -z-10";
+
+  let cleaned = false;
+  let fallbackTimer: number | null = null;
+  const cleanup = () => {
+    if (cleaned) {
+      return;
+    }
+    cleaned = true;
+    if (fallbackTimer !== null) {
+      window.clearTimeout(fallbackTimer);
+      fallbackTimer = null;
+    }
+    if (preloadCleanupTimer !== null) {
+      window.clearTimeout(preloadCleanupTimer);
+      preloadCleanupTimer = null;
+    }
+    iframe.src = "about:blank";
+    iframe.remove();
+  };
+
+  iframe.addEventListener(
+    "load",
+    () => {
+      if (preloadCleanupTimer !== null) {
+        window.clearTimeout(preloadCleanupTimer);
+      }
+      preloadCleanupTimer = window.setTimeout(cleanup, 2_000);
+    },
+    { once: true },
+  );
+  fallbackTimer = window.setTimeout(cleanup, 10_000);
+
   document.body.appendChild(iframe);
 }
 

@@ -345,6 +345,7 @@ export function TabsMultiPage({ embedded = false }: { embedded?: boolean }) {
       if (!activeTab) return;
 
       const preset = getPreset(activeTab.docKind);
+      removeTabConnector(activeTab.id);
 
       const manager = await onlyOfficeManagerFactory.open(
         {
@@ -372,6 +373,7 @@ export function TabsMultiPage({ embedded = false }: { embedded?: boolean }) {
       if (!activeTab) return;
 
       const preset = getPreset(activeTab.docKind);
+      removeTabConnector(activeTab.id);
 
       const manager = await onlyOfficeManagerFactory.open(
         {
